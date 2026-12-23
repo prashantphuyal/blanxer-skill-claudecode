@@ -16,6 +16,7 @@ Drop it into `~/.claude/skills/` and it activates whenever you mention Blanxer, 
 - **Catalog metadata** — categories (fetch-once cached, never auto-create), suppliers (search/create with the honest "supplier_ref is free-text only, not linked to stock-in" caveat).
 - **Orders** — admin/POS/lead create with custom line items, edit-items, status/payment updates, bulk status (with Group1/Group2 rule), paged order listing with channel/printed filters, returns & exchanges on online orders, delete guards.
 - **Offers and discount codes** — the Offers plugin (`/promotion` routes): create / update / pause offers of every kind, quote a cart before an order with a code, never send gift lines, and coupons for stores without Offers (case-insensitive codes, claimed with the order). The Blanxer MCP's offer tools come first when connected.
+- **Offer campaigns & flash sales** — the Offer Campaigns plugin (`/offer-campaign` routes): preview the new prices, schedule a sale, start / end / cancel it, watch a flash sale live, and when to use a campaign instead of an offer.
 - **Transactions & payments** — list, settlement history, subscription lookup, plus the "no date-filter on transaction list" limitation baked in.
 - **Analytics & reporting** — daily overview, sales-by-{product,location,staff,payment}, inventory-value, expenses-by-category, profit-loss, POS shift reconciliation.
 - **Store config** — plan detection (`pos / basic / premium / platinum / plus` vs free tier), delivery-charge matrix (Platinum-only, 6 weight tiers × per-district).

@@ -259,6 +259,7 @@ Any tag containing `:` is dropped before `search_key` is assembled. `key:value` 
 - `POST /inventory/update-outlet` — needs `update_outlet` role. Multi-outlet release adds optional `city` (must be a store delivery place, else 400 `OUTLET_CITY_INVALID`), `online_buffer` (int 0..9999) and `courier_bindings` (whole array replaced). See "Pooled stock".
 - `POST /inventory/change-website-outlet` — repoint `store.website_outlet`; needs `update_outlet`.
 - `GET /inventory/list/{store_id}?outlet=<id>` — current on-hand per outlet. Shows every product ever stocked at the outlet, **zero-stock rows included**. Filters: `page`, `per_page` (≤100), `product_id`, `variant_id`, `category`, `q` (product name or SKU, product or variant), `movement=dead|fast`, `stock_status=IN_STOCK|LOW_IN_STOCK|OUT_OF_STOCK` (applied to the summed stock after grouping), `sort=recent|stock_asc|stock_desc|value_desc|sold_recent|sold_oldest` (`sold_oldest` puts never-sold stock first).
+- `GET /inventory/list/{store_id}` also takes `received_from` / `received_to` (`YYYY-MM-DD`): only stock received in those days.
 - `GET /inventory/summary/{store_id}` — overview cards, built from the same thresholds as the list so the counts always agree. Returns `total_value`, `total_cost`, `total_skus`, `total_qty`, `stock_health{out_of_stock, low_stock, dead_stock, dead_stock_cost}`, `stock_movement{fast_moving, expiring_soon, expired}`, `top_value[]`, `slow_stock[]`, `write_offs{days, items, cost, by_reason[]}`, `value_trend[]`, `thresholds{…}`, `updated_at`.
 - **Shared thresholds** (`features/inventory/constants.ts`) — quote these rather than inventing your own: low stock ≤ **10** units (and > 0), slow/dead = no sale in **90** days (or never sold), fast-moving = sold within **7** days, expiring soon = within **30** days. Timezone for day bucketing is `Asia/Kathmandu`.
 - `GET /inventory/stock-movement-logs/{store_id}` — full movement history. Needs `get_stock_movement`.
@@ -658,10 +659,13 @@ Content-Type: application/json
   "target_outlet": "<destination_outlet_id>",
   "reference_number": "",
   "batches": [ { "batch_id": "<id>", "quantity": 5 } ]   // qty ≥ 1, batch_ids must be unique in the array
+  // or, instead of batches: "items": [ { "product": "<id>", "variant_id": null, "quantity": 5 } ]   (≤500; the server picks the batches, soonest expiry first)
 }
 ```
 
-Response: `{"success": true}`. Role required: `transfer_stock`. Handler: `action-transfer-stock.ts` → `handleBatchTransfer.ts`.
+Optional body fields: `note` (shown to the receiving outlet), `client_request_id` (safe retry).
+
+Response: `{"success": true, "pending": false}`, or `{"success": true, "pending": true, "transfer": {"_id", "status": "PENDING"}}` when the receiving outlet has to accept it first (see "Transfers waiting for approval"). Role required: `transfer_stock`. Handler: `action-transfer-stock.ts` → `handleBatchTransfer.ts`.
 
 **Internal behavior**: for each source batch (must be `is_active`, in the source outlet, belonging to the store), the server writes a `TRANSFER_OUT` log at the source and a matching `TRANSFER_IN` log at the target, then moves the quantity across `inventory_summary` atomically.
 
@@ -677,7 +681,21 @@ Response: `{"success": true}`. Role required: `transfer_stock`. Handler: `action
 1. `GET /inventory/outlets/{store_id}` → resolve source `outlet_id` and destination `target_outlet`.
 2. `GET /inventory/batch/{store_id}?outlet={source_outlet}&product={id}&hasStock=true` → pick `batch_id`s that have enough stock.
 3. `POST /inventory/transfer-stock` with the batches array.
-4. Verify: `GET /inventory/list/{store_id}?outlet={target_outlet}&product_id={id}` should show the transferred quantity as `current_stock` at the destination; source's `current_stock` should have dropped by the same amount.
+4. Verify: `GET /inventory/list/{store_id}?outlet={target_outlet}&product_id={id}` should show the transferred quantity as `current_stock` at the destination; source's `current_stock` should have dropped by the same amount. With `pending: true` the units only show there after the transfer is accepted.
+
+### Transfers waiting for approval
+
+Only on stores with `inventory_transfer_approval` on (the owner's switch in Inventory → Settings; off by default): there **every** transfer waits. The units leave the source outlet at once and are at no outlet until someone decides. Accept / decline: the owner, or stock staff of the receiving outlet. Cancel: the sender, the owner, or a manager of the sending outlet. Accept and cancel take everything still waiting; if some items didn't arrive, decline those first, then accept the rest.
+
+| Method | Path | What |
+|---|---|---|
+| GET | `/inventory/transfers/{store_id}?direction=incoming\|outgoing\|all&status=PENDING\|ACCEPTED\|DECLINED\|CANCELLED\|all&outlet=&page=&limit=` (≤100) | The list |
+| GET | `/inventory/transfers/{store_id}/{id}` | One transfer with its lines |
+| POST | `/inventory/transfers/{store_id}/{id}/accept` | The goods arrived: stock is added at the destination |
+| POST | `/inventory/transfers/{store_id}/{id}/decline` | `{ reason, items?: [{product, variant_id?}] }`. `reason` is required. With `items` only those lines are declined and the rest keep waiting |
+| POST | `/inventory/transfers/{store_id}/{id}/cancel` | `{ reason? }`. The sender takes it back |
+
+Each POST answers `{ success, transfer, units, still_waiting }`. Units declined or cancelled go back to the source outlet.
 
 ### Image upload (before create)
 
@@ -1300,7 +1318,7 @@ ip / user_agent: server-injected
 { "success": true, "_id", "order_number", "total_price", "total_quantity", "delivery_charge", "email", "slug": "" }
 ```
 
-### Store pickup (backend `claude/tsk-154`, not on `origin/dev` yet — rules in the backend's `docs/fulfilment-rules.md`)
+### Store pickup (rules in the backend's `docs/fulfilment-rules.md`)
 
 Platinum stores on advanced inventory with 2+ active outlets can let website shoppers collect an order at an outlet (Setting → Checkout → Store pickup & fulfilment).
 
@@ -1310,7 +1328,7 @@ Platinum stores on advanced inventory with 2+ active outlets can let website sho
 - **Move the fulfilling outlet:** `POST /order/:store_id/:order_id/fulfil-from` `{outlet}` (staff; only before it is sent, not a counter sale, no courier booking). Stock moves with it.
 - Setting: `GET/POST /store/:store_id/checkout/fulfilment` (owner/manager) — `{pickup_enabled, pickup_outlets, choose_outlet, pickup_pay_at_store, pickup_advance {enabled, basis: fixed|percent, amount, percent}}`.
 
-### Pooled stock: selling online from several outlets (multi-outlet release, backend `feat/multi-outlet-pool`, not on `origin/dev` yet)
+### Pooled stock: selling online from several outlets (multi-outlet release)
 
 Contract: `plans/multi-outlet/api-contract.md`. A store is **pooled** when `store.checkout.fulfilment.online_stock === 'pooled'` and it is still eligible. **Every new path checks that first; on any other store the old code runs and the output is identical.** New body fields and query params are optional; new response fields are additive.
 
@@ -1515,7 +1533,7 @@ categories: [String]
 
 ## Offers (mount `/promotion`) — stores with the Offers plugin
 
-Re-verified against `gigbig_backend` branch `feat/offers-engine` (2026-10-18; not on `dev`/prod until that backend ships). Code: `src/features/promotion/`. Plan: `docs/money/plans/offers.md`.
+Re-verified against `gigbig_backend@origin/dev` (2026-12-23). Code: `src/features/promotion/`. Plan: `docs/money/plans/offers.md`.
 
 **Prefer the Blanxer MCP when it is connected**: `blanxer_list_offers`, `blanxer_get_offer`, `blanxer_create_offer`, `blanxer_update_offer`, `blanxer_set_offer_status`, `blanxer_quote_cart`, `blanxer_get_offer_performance` (and `blanxer_how_to { operation: 'create_discount_code' | 'create_automatic_offer' | 'buy_more_save_more' | 'buy_x_get_y' | 'free_gift' | 'bundle_offer' | 'offer_performance' }`). They check products, variants, categories and places first and merge partial edits for you. The routes below are what they call.
 
@@ -1539,7 +1557,7 @@ Auth: Bearer JWT (from the `sk_` exchange), store role. Reads any staff; writes 
 | GET | `/promotion/{store_id}/{id}` | `{ data: Offer & { codes: Code[] } }` |
 | GET | `/promotion/{store_id}/{id}/claims?page=&per_page=&channel=` | `{ data: Claim[], pagination }`; each claim has `order {_id, order_number, customer, phone, status, payment_status, payment_method, total}` and `with` (the order's other offers) |
 | POST | `/promotion/{store_id}` | Create → `{ data: Offer }` |
-| POST | `/promotion/{store_id}/{id}` | Update. **The body replaces the whole offer**: read it first and send everything back with your change. A used offer can't change `kind` / `method` |
+| POST | `/promotion/{store_id}/{id}` | Update. **The body replaces the whole offer, and a missing field gets its default**: read it first and send everything back with your change (also `gifts`, `bxgy.levels`, `bundle.images` / `separate`, all of `display`). A used offer can't change `kind` / `method` |
 | POST | `/promotion/{store_id}/{id}/status` | `{ status: 'active' \| 'paused' \| 'archived' }`. No hard delete; archive is final |
 | POST | `/promotion/{store_id}/quote` | Staff quote, `channel: 'manual' \| 'pos'` (below) |
 | POST | `/promotion/{store_id}/return-preview` | `{ order_id, items: [{product_id, variant_id, quantity}] }` → what a return refunds on an offers order (the kept items re-priced with the order's own offers) |
@@ -1558,11 +1576,16 @@ conditions { min_amount?, min_qty?, payment any|cod|online, places[], customers 
 limits { total?, per_customer? }   (null = unlimited)
 amount_off    { value_type percent|fixed, value, max_discount?, scope {type all|categories|products, categories[], products[{product_id, variant_ids[]}]} }
 free_delivery { value_type (percent), value (100 = free), max_discount? }
-tiers         { basis qty|amount, scope, per_product, levels[{min, value_type, value}] }   (each min bigger than the last, ≤10 levels)
-bxgy          { buy {basis qty|amount, min, scope}, get {qty, scope, value_type free|percent|fixed, value, add?{product_id, variant_id}}, repeat, max_free? }
-bundle        { items[{product_id, variant_id?, qty}] (≥2 units), price_type price|percent|fixed, value, max_sets?, slug, image_url }
+tiers         { basis qty|amount, scope, per_product, levels[{min, value_type, value, gifts?[{product_id, variant_id?, qty}] (≤5)}] }
+              (each min bigger than the last, ≤10 levels; a level needs a value above 0, gifts, or both)
+bxgy          { buy {basis qty|amount, min, scope}, get {qty, scope, value_type free|percent|fixed, value, add?{product_id, variant_id}}, repeat, max_free?,
+                levels?[{buy, get}] (≤10; basis qty only; the highest step reached counts, once) }
+bundle        { items[{product_id, variant_id?, qty}] (≥2 units), price_type price|percent|fixed, value, max_sets?, slug, image_url, images[] (≤8),
+                separate (false = the set price only on the bundle product, not when the items are added one by one) }
 gift          { trigger {basis amount|products, min_amount, scope?, min_qty}, items[{product_id, variant_id?, qty}], auto_add, stop_when_out }
-display       { public, badge (≤30), top_bar, offers_page, countdown, promo_link }
+display       { public, badge (≤30), headline (≤60), card_text (≤80), cart_text (≤140), top_bar_text (≤120),
+                look ''|cards|bars|table, cover_image, cover_prompt, pack_images[],
+                top_bar, offers_page, countdown, promo_link }
 ```
 
 **Bundle offers are sold as a product** (`bundle.product_id`). That product keeps no stock of its own: its stock is the sets the items make (never stock it in). A price changed on that product (Edit Price & Inventory, bulk update / edit) and a name, short description or photos changed in Edit General Information become the offer's too (from 2026-11-04). A generated set photo (`POST /promotion/{store}/bundle-image`) is made in the store's product photo shape (`customization.image_ratio`: 1 = square, 2 = 4:5, 3 = 9:16); crop an uploaded `image_url` to the same shape.
@@ -1610,6 +1633,49 @@ Returns `data: { lines[] (allocations, promo_discount, net, free_qty, added_by),
 - Claims (the use of an offer) are reserved at the order, count once paid / delivered / completed, and go back on cancel, return, failed payment or an abandoned online checkout.
 
 **Order fields:** `promotions[] {promotion_id, code, title, kind, class, method, amount, detail}`, `promo_total`, `delivery_charge_before_promo`; per line `promo_discount`, `promo_allocations[] {promotion_id, amount}`, `free_qty`. Product and order offer amounts are **inside `discount.d_value`** (so every total formula, courier COD and report stays right); a delivery offer lowers `delivery_charge` instead. `promo_discount` is **not** in the line's `discount_amount`. Older orders have none of these.
+
+## Offer campaigns (mount `/offer-campaign`) — plugin `offer_campaigns`
+
+Verified against `gigbig_backend@origin/dev` and a local run of it, 2026-12-23. A campaign rewrites the real prices of the chosen products at `start_at` and restores them at `end_at` (a job runs every minute). When to use it, and what to warn about: SKILL.md → "Offer campaigns and flash sales". MCP: `blanxer_list_offer_campaigns`, `blanxer_get_offer_campaign`, `blanxer_create_offer_campaign`, `blanxer_set_offer_campaign_status`.
+
+`:s` = store id, `:c` = campaign id.
+
+| Method | Path | What |
+|---|---|---|
+| GET | `/offer-campaign/:s` | `{ campaigns }`, newest first, at most 200 |
+| POST | `/offer-campaign/preview/:s` | `{ discount_type, discount_value, selection_type, selection_criteria }` → `{ total, product_count, skipped, skip_reasons, sample[≤12] }`. Changes nothing |
+| POST | `/offer-campaign/:s` | Create → `{ success, campaign, total, skipped }`, status `scheduled` |
+| GET | `/offer-campaign/:s/:c?page=&limit=&status=` (limit ≤200) | `{ campaign, products[], counts, pagination }` |
+| GET | `/offer-campaign/live/:s/:c` | Flash sales only: `{ status, live: { totals { sold, orders, in_checkout, available, checkouts_abandoned }, rows[], sold_out_at } }`; `live: null` otherwise |
+| POST | `/offer-campaign/apply/:s/:c` | Start now |
+| POST | `/offer-campaign/revert/:s/:c` | End now; prices go back |
+| POST | `/offer-campaign/cancel/:s/:c` | Cancel one that hasn't started |
+| POST | `/offer-campaign/resolve/:s/:c` | Work out the product list again before it starts (new products in the category, changed prices) |
+| DELETE | `/offer-campaign/:s/:c` | Refused while it is active |
+
+There is no edit route. Create, resolve, apply and revert need the plugin: without it they answer `Offer Campaigns is not installed. Enable it from Plugins first.`
+
+**Create body**
+
+```json
+{
+  "name": "Weekend shoe sale",
+  "discount_type": "percentage",
+  "discount_value": 20,
+  "price_strategy": "compare_price",
+  "selection_type": "category",
+  "selection_criteria": { "categories": ["<category_id>"] },
+  "start_at": "2026-12-26T10:00:00+05:45",
+  "end_at": "2026-12-28T23:59:00+05:45",
+  "flash_sale": { "enabled": true, "hold_minutes": 3, "max_per_order": 2, "show_countdown": true, "show_stock_left": true, "notify_sms": false }
+}
+```
+
+- `name` 1–120. `discount_type`: `percentage` (≤100), `fixed_amount` (rupees off) or `fixed_price` (every item gets this price, cheaper ones go **up**). `discount_value` > 0. New prices are whole rupees, never below 0.
+- `price_strategy`: `compare_price` (default; the old price shows crossed out) or `direct` (only the price changes).
+- `selection_type` and its `selection_criteria`: `all` → `{}`; `individual` → `{ product_ids }`; `category` → `{ categories }` (ids); `price_range` → `{ min_price, max_price }`.
+- `flash_sale` is optional: `hold_minutes` 2–5 (default 3) keeps units for a shopper in checkout; `max_per_order` 0–100 (0 = no limit); `notify_sms` texts shoppers who asked to be told when it starts (it uses the store's SMS credit; they get an email either way if they left one).
+- Status: `draft`, `scheduled`, `active`, `completed`, `cancelled`.
 
 ## Transactions (mount `/payment`)
 
@@ -1749,6 +1815,14 @@ POST /analytics/ping/:store_id                         (⚠ public; records STOR
 ```
 
 Excludes `Cancelled`/`Returned`/`Inactive` orders from all counts. Dates: `from → startOf day`, `to → endOf day`.
+
+### `/omni-analytics` (owner/manager with analytics access)
+
+**Send whole days (`YYYY-MM-DD`), not timestamps:** these routes round a timestamp up to the end of its Nepal day, which adds a day.
+
+- `GET /omni-analytics/labels/:store_id?from=&to=&channels=&locations=` — orders, net sales, returns and average order per order label (Instagram, Facebook, …), plus the true `total`. An order with two labels counts in full under both, so use `total`, never the sum of the rows; label `''` = orders with no label.
+- `GET /omni-analytics/traffic/:store_id?from=&to=&compare=prev&granularity=day|week|month` — website visitors and where they came from (sources are recorded from 2026-10-29).
+- `between-locations` and `shipped-for-online`: see "Pooled stock".
 
 ### `/sales_overview/:store_id?from=&to=&outlet=`
 
