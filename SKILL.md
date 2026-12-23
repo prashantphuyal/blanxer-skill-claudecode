@@ -9,6 +9,8 @@ This skill lets you push products into a Blanxer vendor store directly via the A
 
 The flow is two POSTs per product: create the product, then stock it into an outlet. Both calls are bearer-token authed against the user's logged-in session.
 
+If a file `LOCAL.md` exists beside this one, read it first: it holds notes for the stores handled on this computer (it is never committed).
+
 ## When to use
 
 Trigger as soon as you see any of:
@@ -401,9 +403,11 @@ When supplier context exists:
 
 - **Pass `supplier` — not `supplier_ref`.** `supplier_ref` is not a field on the `Batch` model, so mongoose has always dropped it silently. Any older recipe that stuffed the supplier name into `reference_number` was only ever writing free text.
 - `reference_number` is still worth sending for the **invoice/bill number** (max 320 chars). It lands on the stock-movement log and is searchable there.
-- **Linking the batch is not a payable.** Stock-in writes no supplier ledger entry. If the user wants the stock recorded as money owed, that's a separate `POST /pos-finance/supplier-entry/{store_id}/{supplier_id}` — offer it, don't assume it. (Full supplier ledger surface is the sibling `blanxer-supplier` skill.)
+- **The bill is posted for you.** With `supplier` set, the same transaction adds quantity × cost to what the store owes them (`supplier_entries` in the reply). **Never post the same delivery again with `/pos-finance/supplier-entry`**: the store would owe it twice.
+- **Paid on delivery?** Add `paid_amount`, plus `payment_method: "BANK"` with `bank_account`, or `"CASH"` (owner / manager only). Ask which account; don't pick one.
+- **Sent back to the supplier:** `POST /inventory/write-off` with `subtype: "PURCHASE_RETURN"` and `supplier`. It takes the stock off and lowers what is owed.
 
-**Be honest with the user**: "Picking a supplier just puts their name in the batch reference and (optionally) records a payable. It doesn't magic-link the vendor to each stocked-in item — Blanxer's batch model doesn't wire that up today."
+Tell the user both effects before you run it: the stock is linked to the supplier, and the bill goes on their account. If the bill is already in Blanxer, leave `supplier` out.
 
 ### 4. Run the upload loop (direct HTTP via API key)
 
@@ -983,7 +987,7 @@ When the user asks to print labels for **existing** products ("reprint labels fo
 
 ```
 BLANXER_API_KEY=sk_...  BLANXER_PRODUCT_IDS=6a00...79,6a00...80  \
-  python3 /Users/prashant/.claude/skills/blanxer-skill/scripts/reprint_barcodes.py
+  python3 ~/.claude/skills/blanxer-skill/scripts/reprint_barcodes.py
 ```
 
 Or search by name substring via `BLANXER_PRODUCT_QUERY="12/7"`, or pass explicit per-product counts via `BLANXER_QUANTITIES='{"6a00...79":3}'` for the by-quantity mode. Default = simple mode (one label per live stock unit).
@@ -1041,10 +1045,10 @@ Look at the result next to the store's other photos before uploading. Upload it 
 
 ## Offers and discount codes
 
-Blanxer's **Offers** plugin replaces coupons: automatic discounts, discount codes, buy more save more (tiers), buy X get Y, bundles, free gifts and free delivery, on the website, manual orders and POS. **The server prices everything; never compute a discount yourself.** Full routes and bodies: `references/api.md` → "Offers".
+Blanxer's **Offers** replace coupons: automatic discounts, discount codes, buy more save more (tiers), buy X get Y, bundles, free gifts and free delivery, on the website, manual orders and POS. **The server prices everything; never compute a discount yourself.** Full routes and bodies: `references/api.md` → "Offers".
 
-1. **Use the Blanxer MCP if it is connected.** `blanxer_get_store_context` says whether the store is on Offers; then `blanxer_how_to { operation }` (`create_discount_code`, `create_automatic_offer`, `buy_more_save_more`, `buy_x_get_y`, `free_gift`, `bundle_offer`, `offer_performance`) gives the exact call, and `blanxer_create_offer` / `blanxer_update_offer` / `blanxer_set_offer_status` / `blanxer_quote_cart` / `blanxer_get_offer_performance` do the work. They check ids first and merge partial edits. The direct API below is the fallback and the reference.
-2. **The store must have the Offers plugin on** (`store.plugins` → `offers`, `details.enabled !== false`; every plan can have it). If it's off, say so: the owner turns it on in the dashboard (Offers in the menu), which moves the existing coupons into Offers with the same codes and counts. Don't switch it on through the API without the owner's yes. Until then a code is a coupon (website checkout only).
+1. **Use the Blanxer MCP if it is connected.** `blanxer_how_to { operation }` (`create_discount_code`, `create_automatic_offer`, `buy_more_save_more`, `buy_x_get_y`, `free_gift`, `bundle_offer`, `offer_performance`) gives the exact call, and `blanxer_create_offer` / `blanxer_update_offer` / `blanxer_set_offer_status` / `blanxer_quote_cart` / `blanxer_get_offer_performance` do the work. They check ids first and merge partial edits. The direct API below is the fallback and the reference.
+2. **Every store has Offers** (since 2026-10-20). There is nothing to install or switch on, and a store without an `offers` entry in `store.plugins` has them too. Old coupons move over by themselves with the same codes and counts.
 3. **Create** with `POST /promotion/{store_id}` (owner/manager). Show the user the offer in plain words first (what the customer gets, products, dates, limits, where it works) and create it after their yes. **Update replaces the whole offer, and a field you leave out goes back to its default**: read it (`GET /promotion/{store_id}/{id}`), change the field, send **everything** back, including the newer fields (`tiers.levels[].gifts`, `bxgy.levels`, `bundle.images`, `bundle.separate`, and all of `display`). Dropping one silently removes that gift, step or picture from a live offer. Pause / resume / archive with `POST /promotion/{store_id}/{id}/status`.
 4. **Orders with a code** (manual or POS): quote first with `POST /promotion/{store_id}/quote` (`channel: 'manual' | 'pos'`, the lines, `code`, `place`, the customer's phone). Tell the user the total and which offers apply, then create the order with the same lines plus `code` (and `removed_offers` / `gift_choices` if the user chose). A code the server refuses creates nothing; report its message.
 5. **Never add gift lines.** Quote lines with `added_by` (gifts, free buy-X-get-Y items) are added by the server on every order. Sending them as products charges them as extra items.
@@ -1053,7 +1057,7 @@ Blanxer's **Offers** plugin replaces coupons: automatic discounts, discount code
 8. **Newer options:** a tier can give free gifts, with or without a discount (`tiers.levels[].gifts`, "buy 3, get a cap"); buy X get Y can have steps (`bxgy.levels`, "buy 2 get 1, buy 5 get 3"); a bundle can carry its own pictures; and `display` sets how the offer looks on the website (`headline`, `card_text`, `cart_text`, `top_bar_text`, `look`, `cover_image`).
 9. **"Put these products on sale from Friday to Sunday" is usually a campaign, not an offer.** See the next section for which to pick.
 
-**Stores without Offers (coupons):** `/coupon/{store_id}` CRUD as before. Since backend PR #325: codes are not case-sensitive, applying a code holds nothing (`POST /public/coupon`, 40 per 10 minutes per IP), a use is claimed with the order and given back on cancel, failed payment or an abandoned online checkout, and retention SMS codes only work for the phone they were sent to. A manual order on such a store can't take a code: give the amount as `discount`.
+**Coupons** (`/coupon/{store_id}`) are the old system. Blanxer copies each one into Offers, so its codes work, but make new codes with `POST /promotion`: it has every kind and rule. Only if `GET /public/promotions/{store_id}` answers `enabled: false` (Blanxer has offers off on its servers) are codes coupons again.
 
 ## Offer campaigns and flash sales (plugin)
 
@@ -1067,8 +1071,8 @@ The **Offer Campaigns** plugin (`offer_campaigns`) schedules a sale: at the star
 | A flash sale with a countdown and "sold so far" | Campaign with `flash_sale` |
 | A code, buy X get Y, tiers, a gift, a bundle, free delivery, or a rule about the cart | Offer (section above) |
 
-1. **Use the Blanxer MCP if it is connected:** `blanxer_how_to { operation: "offer_campaign" }` or `"flash_sale"`, then `blanxer_create_offer_campaign` (it previews first), `blanxer_list_offer_campaigns`, `blanxer_get_offer_campaign`, `blanxer_set_offer_campaign_status`.
-2. **The plugin must be installed** (`store.plugins` → `offer_campaigns`). Without it, create / start / end answer `Offer Campaigns is not installed. Enable it from Plugins first.` The owner installs it in the dashboard (Plugins → Offer Campaigns); don't switch it on without their yes.
+1. **Use the Blanxer MCP if it is connected:** `blanxer_how_to { operation: "offer_campaign" }` or `"flash_sale"`, then `blanxer_create_offer_campaign` (it previews first), `blanxer_list_offer_campaigns`, `blanxer_get_offer_campaign`, `blanxer_set_offer_campaign_status`, `blanxer_switch_offer_campaigns`.
+2. **The plugin has to be on** (`store.plugins` → `offer_campaigns`). It is free and has no settings. If it is off, switch it on yourself as part of the same request: `POST /store/{store_id}/update_plugin { "name": "offer_campaigns", "details": {} }` (owner / manager). Say in the preview that you will, so one yes covers both. First look at `GET /offer-campaign/{store_id}`: scheduled campaigns start running again once it is on, so name them. Send this only when it is missing. Switching off is `delete_plugin { "name": "offer_campaigns" }`, never while a campaign is active: its sale prices would stay.
 3. **Always preview, then show the user, then create.** `POST /offer-campaign/preview/{store_id}` returns how many items change, a sample of old and new prices, and what is skipped and why. Tell the user the products, the new prices, and the start and end **in Nepal time**, and create after their yes. **A campaign can't be edited afterwards**: cancel it before it starts, or end it, and make a new one.
 4. **Times are ISO with a zone.** Send Nepal time as `2026-12-26T10:00:00+05:45`. A time without a zone is read in the server's zone, not Nepal's.
 5. **Things to warn about:**
@@ -1106,6 +1110,31 @@ From the multi-outlet release (live). Opt-in per store, and most stores never ha
 9. **Movement label:** a SALE movement with `subtype: 'ONLINE_FULFILLED'` is an online order whose stock this outlet sent ("Online order (fulfilled here)"). It is not a counter sale.
 10. **Outlet limit:** creating an outlet past the store's limit (`OUTLET_LIMIT`, default 3, set by Blanxer super admin) is refused; existing outlets keep working. Tell the user to ask Blanxer support; there is no other way around it.
 
+## Money, returns and other daily work
+
+The Blanxer MCP has a tool for each of these and is the safer way (it previews, and a repeat is not booked twice). Bodies for the direct API: `references/api.md` → "Daily work routes".
+
+| The user says | MCP tool | Direct API |
+|---|---|---|
+| "NCM paid me for these orders" | `blanxer_get_cod_report`, `blanxer_record_cod_settlement` | `/pos-finance/cod/...` |
+| "I paid the supplier 20,000" | `blanxer_record_supplier_entry` | `/pos-finance/supplier-entry/...` |
+| "Move 50,000 from eSewa to the bank" | `blanxer_transfer_between_accounts` | `/pos-finance/bank-transfer/...` |
+| "The customer returned it / wants another size" (online order) | `blanxer_return_online_order` | `/order/.../return-preview`, then `/return` |
+| "The returned one is broken" | `blanxer_mark_return_damaged` | `/order/.../return-damaged` |
+| "Cancel the pickup", "ask NCM to send it back" | `blanxer_courier_request` | `/order/.../dash/cancel`, `/ncm/return`, ... |
+| "Who are my members, add 100 points" | `blanxer_list_loyalty_members`, `blanxer_adjust_loyalty_points` | `/membership/...` |
+| "Add a size chart to these kurtas" | `blanxer_save_size_guide` | `/size-guide/...` |
+| "What are people waiting for?" | `blanxer_get_restock_demand` | `/stock-alert/demand/...` |
+| "Profit by branch", "sales by product" | `blanxer_get_business_report`, `blanxer_get_sales_breakdown` | `/reports/preview/...`, `/omni-analytics/overview/...` |
+
+Rules for all money routes:
+
+1. **Show it, get a yes, then send it once.** Who, how much, which account, which date.
+2. **Ask which account.** Never pick one because it is the only one that looks right.
+3. **Send a `client_request_id` where the route takes one** (one new id per action) and use the same id if you have to try again. The server then books it once.
+4. **After a timeout, read before you repeat.** Look at the ledger or the order first.
+5. Courier requests reach the real courier at once and can cost money.
+
 ## Failure modes to watch for
 
 - **Bearer token expired (401)**: Tell the user to reload the Blanxer tab (it'll refresh the token), then retry the loop from where it stopped. Don't silently re-run successful items.
@@ -1121,7 +1150,7 @@ Use `scripts/upload_direct_http.py`. It handles the `sk_` → Bearer JWT exchang
 
 ```
 BLANXER_API_KEY=sk_...  BLANXER_OUTLET_ID=<outlet_id>  BLANXER_CSV=<csv_path>  \
-  python3 /Users/prashant/.claude/skills/blanxer-skill/scripts/upload_direct_http.py
+  python3 ~/.claude/skills/blanxer-skill/scripts/upload_direct_http.py
 ```
 
 Optional env vars: `BLANXER_CHANNEL` (default 3=POS), `BLANXER_DELAY_S` (default 3s), `BLANXER_BARCODE_PDF` (default `<CSV dir>/barcodes.pdf`, `""` to skip). The script derives `store_id` from the key (chars 3..27) and prints the resolved store name before running. Confirm it before letting it loose on production data.

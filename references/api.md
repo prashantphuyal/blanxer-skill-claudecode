@@ -494,7 +494,7 @@ Each place row: `[districtName: string, enabled: boolean, ...6 weight-tier price
 
 ## Suppliers (POS-finance, optional in the upload flow)
 
-Mounted at `/pos-finance`. Suppliers are a **record-keeping** entity — they exist for payable tracking in POS-finance, not for automatic stock↔vendor linking. See the linkage caveat below before wiring this into any upload logic.
+Mounted at `/pos-finance`. Stock-in and purchase returns take a `supplier` and post to their account by themselves (below).
 
 **Search / list** — `get-suppliers.ts`. Auth: any store user.
 
@@ -518,7 +518,7 @@ POST /pos-finance/suppliers/{store_id}
 - `PATCH /pos-finance/suppliers/{store_id}/{id}` — edit supplier fields.
 - `GET /pos-finance/supplier-balance/{store_id}/{id}` — current payable/receivable balance.
 - `GET /pos-finance/supplier-ledger/{store_id}/{id}` — full ledger history.
-- `POST /pos-finance/supplier-entry/{store_id}/{id}` — record a payable (purchase on credit) or a payment. This is the endpoint the user hits *if* they want the current stock-in to hit the supplier's payable ledger — it's not automatic.
+- `POST /pos-finance/supplier-entry/{store_id}/{id}` — a payment, bill or credit by hand; body under "Daily work routes". Not for a delivery that was stocked in with `supplier`: that bill is already posted.
 
 **Supplier ↔ stock-in linkage (changed — this used to be a "not supported" caveat).**
 
@@ -529,10 +529,11 @@ POST /pos-finance/suppliers/{store_id}
   "reference_number": "INV-4471", "items": [ … ] }
 ```
 
-Two things that have **not** changed:
+What to know:
 
 - **`supplier_ref` is not a field on `Batch`.** Mongoose has always dropped it silently, so any recipe that wrote the supplier name into `reference_number` and called it a link was writing free text into a different field. Send `supplier`.
-- **Linking a batch is not accounting.** Stock-in posts nothing to the supplier's ledger. If the user wants the stock recorded as money owed, that is a separate `POST /pos-finance/supplier-entry/{store_id}/{supplier_id}` — ask before firing.
+- **The bill is posted too** (it was not before): with `supplier`, the same transaction puts a PURCHASE of quantity × cost on their ledger and returns `supplier_entries`. `bulk-stock-in` posts one per chunk. Optional: `paid_amount` (+ `payment_method: 'CASH' | 'BANK'`, `bank_account`), which posts the PAYMENT as well (owner / manager). `client_request_id` (≤120) makes a repeat harmless.
+- **Purchase return:** `POST /inventory/write-off` with `subtype: 'PURCHASE_RETURN'` and `supplier` posts the credit.
 
 `reference_number` (max 320 chars) is still the right place for the **invoice / bill number**; it reaches the stock-movement log and is searchable there.
 
@@ -540,7 +541,7 @@ Two things that have **not** changed:
 
 1. Search / create the supplier as above, capture `_id`.
 2. Pass `supplier: "<_id>"` on every `stock-in` call of that delivery, with the bill number in `reference_number`.
-3. Only if the user asks for the payable: `POST /pos-finance/supplier-entry/{store_id}/{supplier_id}`.
+3. Don't post the payable again: it is done. `supplier-entry` is for payments and for bills without stock.
 
 ## Cost price and batch cost (verified against `gigbig_backend@origin/dev` 2026-10-28)
 
@@ -1240,31 +1241,40 @@ GET /order/:store_id/:order_id
 
 ### Returns & exchanges (online orders)
 
-POS sales have their own `/pos/sale/:store_id/:id/return`; these three are for orders from the storefront/admin.
+POS sales have their own `/pos/sale/:store_id/:id/return`; these are for website, manual and app orders.
 
 ```
-GET  /order/:store_id/:order_id/returnable   owner|manager|csr — what is still eligible, per line
-GET  /order/:store_id/:order_id/returns      owner|manager|csr — returns already recorded
-POST /order/:store_id/:order_id/return       owner|manager     — record one
+GET  /order/:store_id/:order_id/returnable       owner|manager|csr — what is still eligible, per `line`
+GET  /order/:store_id/:order_id/returns          owner|manager|csr — returns already recorded
+POST /order/:store_id/:order_id/return-preview   owner|manager|csr — the server's numbers; same items, writes nothing
+POST /order/:store_id/:order_id/return           owner|manager     — record one
+POST /order/:store_id/:order_id/return-damaged   staff with the return right — { items: [{ …, quantity }] }: returned goods that can't be sold
 ```
 
 ```jsonc
 {
   "type": "REFUND",                 // REFUND | EXCHANGE
   "items": [                        // ≥1
-    { "product_id": "…", "variant_id": "…", "product_name": "…",
-      "quantity": 1, "price": 0,
-      "reason": "DAMAGED" }         // 'DAMAGED' skips restock (mirrors POS); anything else is free text
+    { "line": 0,                    // from /returnable; tells two lines of one product apart
+      "product_id": "…", "variant_id": "…", "product_name": "…",
+      "quantity": 1,
+      "reason": "DAMAGED" }         // 'DAMAGED' is never restocked; anything else is free text
   ],
-  "exchange_items": [               // EXCHANGE only
-    { "product_id": "…", "variant_id": "…", "quantity": 1, "price": 0, "name": "…" }
+  "exchange_items": [               // EXCHANGE only; the server prices catalogue items
+    { "product_id": "…", "variant_id": "…", "quantity": 1 }
   ],
-  "refund_amount": 0,               // optional override — omit to use the computed value
-  "collect_amount": 0               // optional — what to collect when the replacement costs more
+  "refund_amount": 0,               // optional, at most the preview's max_refund
+  "collect_amount": 0,              // optional: what to collect when the replacement costs more
+  "paid_from": { "account": "…" },  // or { "shift_id": "…" } | { "store_credit": true } | { "outside": true } | {}
+  "restock": true,                  // default false
+  "notes": "",
+  "client_request_id": "…"          // a repeat with the same id is one return
 }
 ```
 
-**Money is settled manually**, which is why both amounts are overridable: waive a difference, add a restocking fee, hand back goodwill. A non-`DAMAGED` return restocks through `handle-inventory-return-restock`; loyalty is reversed via `reverseLoyaltyOnCancel`.
+- **Don't send prices** for returned or catalogue items: the server uses the order's own line and ignores yours.
+- **Ask where the refund was paid from.** `{}` = "not known yet": it waits in Finance → Reconcile. Leaving `paid_from` out lets the server guess, so always send it when money goes back.
+- An exchange makes a new order for the replacement.
 
 ### Export
 
@@ -1294,7 +1304,7 @@ customer_address_city: string, min 2, max 320             (REQUIRED)
 customer_address: string, min 2, max 320                  (REQUIRED)
 customer_address_landmark: string, max 320, default ''
 order_note: string, max 320, default ''
-coupon: string, default ''         // stores without Offers: the coupon _id; read only if length > 20 (a 24-hex id, else looked up as a code)
+coupon: string, default ''         // only while Blanxer has offers off: the coupon _id; read only if length > 20 (a 24-hex id, else looked up as a code)
 code: string ≤40, default ''       // stores with Offers: the typed code (any case); one per order
 removed_offers: string[] ≤20       // stores with Offers
 gift_choices: { [offerId]: 'productId|variantId' }   // stores with Offers
@@ -1309,7 +1319,7 @@ ip / user_agent: server-injected
 - `paymentMethod` is a **free string**; only `'COD'` is special-cased. If `paymentMethod == 'COD'` and the delivery location has COD disabled → rejected.
 - **Status set to `'Pending'`** if `paymentMethod == 'COD'`, else `'Inactive'`. COD orders immediately reduce inventory; non-COD wait for payment.
 - **Silent no-op success for spam**: emails containing `mailinator.net` or phone `0000000000` return the shape below with `_id: ''` and no order created. The code / coupon isn't checked on this path.
-- **Coupons (stores without Offers), since backend #325:** codes are trimmed and upper-cased (not case-sensitive); `POST /public/coupon` holds nothing and is rate-limited to 40 / 10 min / IP; the use is claimed inside the order's transaction (the loser of a last-use race gets `This coupon has just been used up`) and given back on cancel, failed payment or an expired unpaid checkout; retention SMS codes are bound to the order's phone (another phone: `Coupon code not available`).
+- **Coupons (only used while Blanxer has offers off), since backend #325:** codes are trimmed and upper-cased (not case-sensitive); `POST /public/coupon` holds nothing and is rate-limited to 40 / 10 min / IP; the use is claimed inside the order's transaction (the loser of a last-use race gets `This coupon has just been used up`) and given back on cancel, failed payment or an expired unpaid checkout; retention SMS codes are bound to the order's phone (another phone: `Coupon code not available`).
 - **Offers stores:** the order is priced by the offers engine; a rejected `code` fails with HTTP 401 `{"fields":{"code": "<message>"}}` and the response adds `offers {applications, code, totals}`. Never send gift lines (`added_by` in a quote) as products.
 
 **Response:**
@@ -1531,7 +1541,7 @@ categories: [String]
 - **`changeOrderItems`**: `-1` = leave unchanged; `0` = clear (marks `Unpaid` if was `Partial`); `>0` = set + mark `Partial`.
 - **Global integrity rule everywhere**: `discount.d_value + partial_payment_amount <= product_total` (`+ delivery_charge` in `changeOrderItems`).
 
-## Offers (mount `/promotion`) — stores with the Offers plugin
+## Offers (mount `/promotion`) — every store
 
 Re-verified against `gigbig_backend@origin/dev` (2026-12-23). Code: `src/features/promotion/`. Plan: `docs/money/plans/offers.md`.
 
@@ -1539,11 +1549,7 @@ Re-verified against `gigbig_backend@origin/dev` (2026-12-23). Code: `src/feature
 
 ### Is the store on Offers?
 
-`store.plugins` has `{ name: 'offers', details: { enabled, display } }`, on unless `enabled === false`. Read it from `GET /store/{store_id}` (`plugins`), or `GET /public/promotions/{store_id}` → `enabled`. Every plan can have it (no plan gate).
-
-- **Turn on / save settings:** `POST /store/{store_id}/update_plugin { name: 'offers', details: { enabled: true, display: {...} } }` (owner/manager). Turning it on **moves the store's coupons into Offers** (same `_id`, codes and use counts; safe to repeat). Ask the owner first; normally they switch it on in the dashboard (Offers in the menu).
-- **Off:** `POST /store/{store_id}/delete_plugin { name: 'offers' }`.
-- Not on Offers: codes are still coupons (`/coupon/...`, website checkout only). Don't create offers for such a store: its orders are priced with coupons, so an offer would never apply.
+**Yes, every store is, since 2026-10-20.** Don't look for `offers` in `store.plugins`: it only holds how offers look on the website (`details.display`) and most stores have no entry. `GET /public/promotions/{store_id}` → `enabled` is `false` only while Blanxer has the engine off on its servers; codes are coupons then. Old coupons move into Offers by themselves (same `_id`, codes and counts).
 
 ### Staff routes
 
@@ -1618,7 +1624,7 @@ Returns `data: { lines[] (allocations, promo_discount, net, free_qty, added_by),
 - `no_delivery_offers: true` when staff type the delivery charge (the order's `override_delivery_charge ≥ 0` does the same).
 - A once-per-customer code needs the customer's phone (`phone` or `customer_id`), else `need_phone`.
 
-### Orders on an Offers store
+### Orders and offers
 
 | Endpoint | Offer fields | Notes |
 |---|---|---|
@@ -1653,7 +1659,10 @@ Verified against `gigbig_backend@origin/dev` and a local run of it, 2026-12-23. 
 | POST | `/offer-campaign/resolve/:s/:c` | Work out the product list again before it starts (new products in the category, changed prices) |
 | DELETE | `/offer-campaign/:s/:c` | Refused while it is active |
 
-There is no edit route. Create, resolve, apply and revert need the plugin: without it they answer `Offer Campaigns is not installed. Enable it from Plugins first.`
+There is no edit route. Create, resolve, apply and revert need the plugin: without it they answer `Offer Campaigns is not installed. Enable it from Plugins first.`, and nothing starts or ends by itself.
+
+- **On:** `POST /store/:s/update_plugin { "name": "offer_campaigns", "details": {} }` (owner / manager). Only when it is missing. Scheduled campaigns run again.
+- **Off:** `POST /store/:s/delete_plugin { "name": "offer_campaigns" }`. Not while one is active: its prices would stay. The history is kept.
 
 **Create body**
 
@@ -1822,7 +1831,13 @@ Excludes `Cancelled`/`Returned`/`Inactive` orders from all counts. Dates: `from 
 
 - `GET /omni-analytics/labels/:store_id?from=&to=&channels=&locations=` — orders, net sales, returns and average order per order label (Instagram, Facebook, …), plus the true `total`. An order with two labels counts in full under both, so use `total`, never the sum of the rows; label `''` = orders with no label.
 - `GET /omni-analytics/traffic/:store_id?from=&to=&compare=prev&granularity=day|week|month` — website visitors and where they came from (sources are recorded from 2026-10-29).
+- `GET /omni-analytics/overview/:store_id?from=&to=&compare=prev&locations=&channels=` — totals and the split by place, channel, payment, staff, city and hour, with the period before; `customers/:store_id` — new, returning, top buyers. Also `trend`, `location`, `products`, `places`.
+- **Totals come from a daily summary that is refreshed every 5 minutes**, so an order made a moment ago may be missing.
 - `between-locations` and `shipped-for-online`: see "Pooled stock".
+
+### `GET /reports/preview/:store_id` (owner/manager) — the dashboard's reports as rows
+
+`?type=&from=&to=&locations=&channels=&limit=` (≤1000 rows a table) → `{ title, summary, tables: [{ name, columns, rows, more, note }] }`. Types include `sales_register` (`per_line=1` = one row per item), `payments_collections`, `returns_register`, `branch_pnl`, `sales_by_product`, `channel_location_summary` (`granularity=day|week|month`) and `party_statement` (`party_type=supplier|customer&party_id=`). `POST /reports/:store_id` makes the file version.
 
 ### `/sales_overview/:store_id?from=&to=&outlet=`
 
@@ -1890,6 +1905,45 @@ All any-store-member reads:
 - `GET /pos-finance/customer-ledger/:store_id/:id`
 
 Reporting-adjacent (financially aggregated) but per-entity, not store-wide dashboards.
+
+## Daily work routes (read from `gigbig_backend@origin/dev`, 2026-12-23)
+
+`:s` = store id, `:o` = order id. Owner / manager unless said. Show the user first, then send; see SKILL.md → "Money, returns and other daily work".
+
+**COD paid out by couriers** (`/pos-finance`)
+
+| Method | Path | What |
+|---|---|---|
+| GET | `/cod/:s?status=pending&courier=&from=&to=&q=&page=&limit=` (≤200) | Orders whose COD the courier still holds |
+| GET | `/cod/:s/summary`, `/shortfalls`, `/settlements` | Totals per courier; short payouts; past payouts |
+| POST | `/cod/:s` | `{ deposit_account?, courier?, settlement_ref?, date?, lines: [{ order, collected, delivery_charge, note? }] }` |
+| POST | `/cod/:s/remit-matching` | Every matching order at once: `{ courier?, from?, to?, deposit_account?, settlement_ref?, date?, fee_default, limit }` (≤1000). Repeat until `remaining` is 0 |
+| POST | `/cod/:s/recover` | `{ remittance, order, amount, date?, deposit_account?, note?, client_request_id }` |
+
+**Suppliers and accounts** (`/pos-finance`)
+
+- `POST /supplier-entry/:s/:supplier` `{ type: 'PAYMENT' | 'PURCHASE' | 'RETURN', amount, date?, reference?, notes?, payment_method: 'CASH' | 'BANK', bank_account?, client_request_id }`
+- `POST /bank-transfer/:s` `{ from_account, to_account, amount, client_request_id }`
+
+**Orders after booking** (`/order`)
+
+- `POST /:s/:o/fulfil-from { outlet }` — ship from another outlet. Refused when "Fulfil from any outlet" is off.
+- `POST /:s/:o/{dash,daraz,hello-service}/cancel { reason }`; `POST /:s/:o/ncm/return { reason? }`; `POST /:s/:o/ncm/redirect { name, phone, address, cod_value? }`. NCM has no cancel.
+- `POST /:s/:o/hello-service { city_id, city_name, service_type (1-3), parcel_type_id, shop_id, cod_value, quantity, weight, note, nearby_landmark, alternate_phone }`. The ids come from `GET /order/hello-service-options/:s` and `GET /order/hello-service-cities/:s`.
+
+**Stock**
+
+- `GET /inventory/batch/:s?supplier=` — batches from one supplier.
+- `POST /inventory/update-batch { store_id, outlet_id, batch_id, mfg_date?, expiry_date?, bin_location? }` — dates and bin only.
+- `GET /stock-alert/demand/:s` — "notify me" sign-ups per product; `GET /stock-alert/subscribers/:s?product=`; `POST /stock-alert/clear/:s { product }`.
+
+**Size guides:** `GET /size-guide/all/:s`; `POST /size-guide/:s { name, content }` (HTML), `/size-guide/:s/:id` to edit; `DELETE /size-guide/:s/:id`. Link one with `size_guide` on `POST /product/variant_inventory/:s/:product`; that route replaces the variants, so send all of them.
+
+**Forms:** `GET /forms/:s`, `GET /forms/:s/:form/submissions`.
+
+**Loyalty:** `GET /membership/:s`; `POST /membership/:s { name, phone_number, email?, tier? }`; `POST /membership/:s/:member/adjust { points, note }` (points can be negative; `note` is required). **Adjust has no request id: a repeat adds the points again.** Read the balance first. Setup: `/membership/config/:s`, `/membership/rewards/:s`.
+
+**Barcode PDF:** also takes `code_type: 'qr'`, `crossed_as_mrp` and the `jewelry_tag_90` label.
 
 ## Cross-cutting caveats to code around
 
