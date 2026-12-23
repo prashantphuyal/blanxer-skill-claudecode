@@ -31,6 +31,9 @@ Usage (dry run first, always):
   --apply            correct the auto-fixable batches (owner / manager key only)
   --supplier-adjust  also post supplier debit/credit notes for each correction
   --product ID       only this product
+  --match-product-cost  treat the product's / variant's Cost Price as correct and flag
+                     EVERY batch whose cost differs from it (any date, any gap), not just
+                     prefilled ones. Products without a Cost Price are left alone.
 
 Needs the Blanxer backend with /inventory/item-costs and
 /inventory/batch-cost/preview-many|correct-many (Oct 2026). A re-run is safe:
@@ -50,6 +53,7 @@ UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML,
 REASON = {
     "product_cost": "Stock-in pre-filled the selling price / 0 as cost; set to the product's cost price",
     "last_good_batch": "Stock-in pre-filled the selling price / 0 as cost; set to the last correct batch cost",
+    "product_cost_match": "Batch cost differed from the product's cost price; set to the product's cost price",
 }
 
 ap = argparse.ArgumentParser()
@@ -59,6 +63,7 @@ ap.add_argument("--preview", action="store_true")
 ap.add_argument("--apply", action="store_true")
 ap.add_argument("--supplier-adjust", action="store_true")
 ap.add_argument("--product")
+ap.add_argument("--match-product-cost", action="store_true")
 args = ap.parse_args()
 
 # ── auth (Cloudflare needs browser headers on every request, the exchange too) ──
@@ -121,6 +126,19 @@ def plan_item(item, before_ts):
     newest_good = max(good, key=lambda b: ms(b.get("received_at"))) if good else None
     pc = float(item.get("product_cost") or 0)
     out = []
+    if args.match_product_cost:
+        for b in batches:
+            cost = float(b.get("cost_price") or 0)
+            if pc <= 0 or paisa(cost) == paisa(pc):
+                continue
+            row = {"batch": b, "price": price, "old_cost": cost, "why": "differs_from_product_cost",
+                   "new_cost": None, "source": None, "client": None}
+            if price > 0 and paisa(pc) >= paisa(price):
+                row["client"] = "product_cost_not_below_price"
+            else:
+                row.update(new_cost=pc, source="product_cost_match")
+            out.append(row)
+        return out
     for b in batches:
         cost = float(b.get("cost_price") or 0)
         if price > 0 and paisa(cost) * 100 > paisa(price) * HIGH_PCT:
@@ -238,9 +256,11 @@ with open(out, "w", newline="") as fh:
 
 count = lambda rows, k, v: sum(1 for r in rows if r[k] == v)
 print(f"\nFlagged batches: {len(plan)}  (cost 0: {count(plan, 'why', 'zero_cost')}, "
-      f"cost = selling price: {count(plan, 'why', 'equals_price')}, above price: {count(plan, 'why', 'above_price')})")
+      f"cost = selling price: {count(plan, 'why', 'equals_price')}, above price: {count(plan, 'why', 'above_price')}, "
+      f"differs from product cost: {count(plan, 'why', 'differs_from_product_cost')})")
 print(f"  auto-fix: {len(auto)}  (product cost: {count(auto, 'source', 'product_cost')}, "
-      f"last correct batch: {count(auto, 'source', 'last_good_batch')})")
+      f"last correct batch: {count(auto, 'source', 'last_good_batch')}, "
+      f"product cost match: {count(auto, 'source', 'product_cost_match')})")
 print(f"  user must enter: {len(client)}  (no source: {count(client, 'client', 'no_source')}, "
       f"above price: {count(client, 'client', 'above_price')})")
 if skipped_items:

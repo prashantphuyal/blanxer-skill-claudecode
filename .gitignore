@@ -9,3 +9,5 @@ __pycache__/
 exchange.json
 barcodes.pdf
 progress.jsonl
+LOCAL.md
+._*
